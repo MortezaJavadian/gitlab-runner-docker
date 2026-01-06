@@ -1,0 +1,102 @@
+services:
+  gitlab:
+    image: gitlab/gitlab-ce:17.11.2-ce.0
+    container_name: gitlab
+    restart: always
+    hostname: "gitlab.local"
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://$HOST_IP:${GITLAB_PORT}' # Set by start.sh or .env
+        gitlab_rails['gitlab_shell_ssh_port'] = 2222
+        puma['worker_processes'] = 5
+        gitlab_rails['prometheus_monitoring_enabled'] = false
+        prometheus_monitoring['enable'] = false
+        prometheus['enable'] = false
+        alertmanager['enable'] = false
+    ports:
+      - "${GITLAB_PORT}:${GITLAB_PORT}" # Set by start.sh or .env
+      - "4430:443"
+      - "2222:22"
+      - "5050:5050"
+    volumes:
+      - "${GITLAB_HOME}/config:/etc/gitlab"
+      - "${GITLAB_HOME}/logs:/var/log/gitlab"
+      - "${GITLAB_HOME}/data:/var/opt/gitlab"
+    mem_limit: 8g
+    cpus: 4.0
+    healthcheck:
+      test: ["CMD", "curl", "-fsSL", "http://localhost:${GITLAB_PORT}/"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+    networks:
+      - gitlab-net
+
+  gitlab-runner:
+    image: gitlab/gitlab-runner:v17.11.0
+    container_name: gitlab-runner
+    restart: always
+    privileged: true
+    depends_on:
+      gitlab:
+        condition: service_healthy
+    volumes:
+      - "${GITLAB_RUNNER_HOME}/config:/etc/gitlab-runner"
+      - "/var/run/docker.sock:/var/run/docker.sock"
+      - "/srv/gitlab-runner/cache:/srv/gitlab-runner/cache"   # persistent cache dir on host -> inside runner
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "pgrep", "-f", "gitlab-runner"]
+      interval: 30s
+      retries: 5
+      start_period: 20s
+      timeout: 10s
+    networks:
+      - gitlab-net
+
+
+  patch-runner:
+    image: alpine:3.18
+    container_name: patch-runner
+    depends_on:
+      gitlab-runner:
+        condition: service_healthy
+    volumes:
+      - "${GITLAB_RUNNER_HOME}/config:/etc/gitlab-runner"
+    entrypoint: ["sh", "-c"]
+    command: |
+      echo "🔧 Patching config.toml...";
+      export CONFIG=/etc/gitlab-runner/config.toml
+
+      # Ensure network_mode is set correctly
+      if grep -q '^\s*network_mode' "$$CONFIG"; then
+        sed -i 's|^\s*network_mode\s*=.*|    network_mode = "gitlab-net"|' "$$CONFIG"
+      else
+        sed -i '/\[runners.docker\]/a \    network_mode = "gitlab-net"' "$$CONFIG"
+      fi
+
+      # Set memory limit if not set
+      if grep -q '^\s*memory' "$$CONFIG"; then
+        sed -i 's|^\s*memory\s*=.*|    memory = "8g"|' "$$CONFIG"
+      else
+        sed -i '/\[runners.docker\]/a \    memory = "8g"' "$$CONFIG"
+      fi
+
+      # Set CPU limit if not set
+      if grep -q '^\s*cpus' "$$CONFIG"; then
+        sed -i 's|^\s*cpus\s*=.*|    cpus = "4"|' "$$CONFIG"
+      else
+        sed -i '/\[runners.docker\]/a \    cpus = "4"' "$$CONFIG"
+      fi
+
+      echo "✅ Patch applied.";
+      exit 0;
+
+    restart: "no" # Prevents it from restarting
+    # This will make the container *automatically disappear*
+    labels:
+      - "auto-remove=true"
+
+networks:
+  gitlab-net:
+    external: true
